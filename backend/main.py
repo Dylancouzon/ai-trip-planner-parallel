@@ -1,13 +1,16 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
+import json
 import os
-import time
-from datetime import datetime
+from pathlib import Path
 from dotenv import load_dotenv, find_dotenv
 load_dotenv(find_dotenv())
+
+# Feature flag toggles semantic retrieval for the local agent.
+ENABLE_RAG = os.getenv("ENABLE_RAG", "1").lower() not in {"0", "false", "no"}
 
 # Minimal observability via Arize/OpenInference (optional)
 try:
@@ -30,9 +33,11 @@ from langgraph.graph import StateGraph, END, START
 from langgraph.prebuilt import ToolNode
 from typing_extensions import TypedDict, Annotated
 import operator
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import BaseMessage, SystemMessage
 from langchain_core.tools import tool
-from langchain_openai import ChatOpenAI
+from langchain_core.documents import Document
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_community.vectorstores import InMemoryVectorStore
 
 
 class TripRequest(BaseModel):
@@ -46,6 +51,130 @@ class TripRequest(BaseModel):
 class TripResponse(BaseModel):
     result: str
     tool_calls: List[Dict[str, Any]] = []
+
+
+# RAG helper: materialize curated local-guide blurbs as LangChain documents.
+def _load_local_documents(path: Path) -> List[Document]:
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text())
+    except Exception:
+        return []
+
+    docs: List[Document] = []
+    for row in raw:
+        description = row.get("description")
+        city = row.get("city")
+        if not description or not city:
+            continue
+        interests = row.get("interests", []) or []
+        metadata = {
+            "city": city,
+            "interests": interests,
+            "source": row.get("source"),
+        }
+        # Prefix city + interests in the content so embeddings capture location context.
+        interest_text = ", ".join(interests) if interests else "general travel"
+        content = f"City: {city}\nInterests: {interest_text}\nGuide: {description}"
+        docs.append(Document(page_content=content, metadata=metadata))
+    return docs
+
+
+class LocalGuideRetriever:
+    """Embeds curated blurbs and returns the best matches for a request."""
+    def __init__(self, data_path: Path):
+        self._docs = _load_local_documents(data_path)
+        self._embeddings: Optional[OpenAIEmbeddings] = None
+        self._vectorstore: Optional[InMemoryVectorStore] = None
+        if ENABLE_RAG and self._docs and not os.getenv("TEST_MODE"):
+            try:
+                model = os.getenv("OPENAI_EMBED_MODEL", "text-embedding-3-small")
+                self._embeddings = OpenAIEmbeddings(model=model)
+                store = InMemoryVectorStore(embedding=self._embeddings)
+                store.add_documents(self._docs)
+                self._vectorstore = store
+            except Exception:
+                self._embeddings = None
+                self._vectorstore = None
+
+    @property
+    def is_empty(self) -> bool:
+        return not self._docs
+
+    def retrieve(self, destination: str, interests: Optional[str], *, k: int = 3) -> List[Dict[str, Any]]:
+        if not ENABLE_RAG or self.is_empty:
+            return []
+
+        if not self._vectorstore:
+            return self._keyword_fallback(destination, interests, k=k)
+
+        query = destination
+        if interests:
+            query = f"{destination} with interests {interests}"
+        try:
+            # Using the LangChain retriever ensures query embeddings + searches are traced.
+            retriever = self._vectorstore.as_retriever(search_kwargs={"k": max(k, 4)})
+            docs = retriever.invoke(query)
+        except Exception:
+            return self._keyword_fallback(destination, interests, k=k)
+
+        top_docs = docs[:k]
+        results = []
+        for doc in top_docs:
+            score_val: float = 0.0
+            if isinstance(doc.metadata, dict):
+                maybe_score = doc.metadata.get("score")
+                if isinstance(maybe_score, (int, float)):
+                    score_val = float(maybe_score)
+            results.append(
+                {
+                    "content": doc.page_content,
+                    "metadata": doc.metadata,
+                    "score": score_val,
+                }
+            )
+
+        if not results:
+            return self._keyword_fallback(destination, interests, k=k)
+        return results
+
+    def _keyword_fallback(self, destination: str, interests: Optional[str], *, k: int) -> List[Dict[str, Any]]:
+        dest_lower = destination.lower()
+        interest_terms = [part.strip().lower() for part in (interests or "").split(",") if part.strip()]
+
+        def _score(doc: Document) -> int:
+            score = 0
+            city_match = doc.metadata.get("city", "").lower()
+            if dest_lower and dest_lower.split(",")[0] in city_match:
+                score += 2
+            for term in interest_terms:
+                if term and term in " ".join(doc.metadata.get("interests") or []).lower():
+                    score += 1
+                if term and term in doc.page_content.lower():
+                    score += 1
+            return score
+
+        scored_docs = [(_score(doc), doc) for doc in self._docs]
+        scored_docs.sort(key=lambda item: item[0], reverse=True)
+        top_docs = scored_docs[:k]
+        results = []
+        for score, doc in top_docs:
+            city_value = doc.metadata.get("city", "").lower()
+            if score <= 0 and dest_lower not in city_value:
+                continue
+            results.append(
+                {
+                    "content": doc.page_content,
+                    "metadata": doc.metadata,
+                    "score": float(score),
+                }
+            )
+        return results
+
+
+# Singleton retriever keeps embeddings warm across requests.
+LOCAL_GUIDE_RETRIEVER = LocalGuideRetriever(Path(__file__).resolve().parent / "data" / "local_guides.json")
 
 
 def _init_llm():
@@ -309,6 +438,7 @@ class TripState(TypedDict):
     research: Optional[str]
     budget: Optional[str]
     local: Optional[str]
+    local_context: Optional[str]
     final: Optional[str]
     tool_calls: Annotated[List[Dict[str, Any]], operator.add]
 
@@ -368,17 +498,56 @@ def local_agent(state: TripState) -> TripState:
     req = state["trip_request"]
     destination = req["destination"]
     interests = req.get("interests", "local culture")
+    # Pull semantic matches from curated dataset when the flag allows it.
+    retrieved = LOCAL_GUIDE_RETRIEVER.retrieve(destination, interests)
+    context_lines = []
+    citation_lines = []
+    for idx, item in enumerate(retrieved, start=1):
+        meta = item.get("metadata", {})
+        label = meta.get("city") or destination
+        context_lines.append(f"[{idx}] {label}: {item.get('content')}")
+        if meta.get("source"):
+            citation_lines.append(f"[{idx}] {meta['source']}")
+    if context_lines:
+        context_text = "\n".join(context_lines)
+    elif ENABLE_RAG:
+        context_text = "No curated context available."
+    else:
+        context_text = "Context unavailable because ENABLE_RAG is disabled."
+
     prompt_t = (
         "You are a local guide.\n"
-        "Suggest authentic experiences in {destination} for interests: {interests}."
+        "Use the retrieved travel notes to suggest authentic experiences in {destination} for interests: {interests}.\n"
+        "Context:\n{context}\n"
+        "Cite the numbered items when you rely on them."
     )
-    vars_ = {"destination": destination, "interests": interests}
+    vars_ = {"destination": destination, "interests": interests, "context": context_text}
     with using_prompt_template(template=prompt_t, variables=vars_, version="v1"):
         agent = llm.bind_tools([local_flavor, local_customs, hidden_gems])
         res = agent.invoke([SystemMessage(content=prompt_t.format(**vars_))])
 
     out = res.content
     calls: List[Dict[str, Any]] = []
+    if retrieved:
+        # Surface retrieval metadata in the trace for observability dashboards.
+        calls.append(
+            {
+                "agent": "local",
+                "tool": "local_guides_retriever",
+                "args": {
+                    "destination": destination,
+                    "interests": interests,
+                    "results": [
+                        {
+                            "city": item.get("metadata", {}).get("city"),
+                            "source": item.get("metadata", {}).get("source"),
+                            "score": round(float(item.get("score", 0.0)), 4),
+                        }
+                        for item in retrieved
+                    ],
+                },
+            }
+        )
     if getattr(res, "tool_calls", None):
         for c in res.tool_calls:
             calls.append({"agent": "local", "tool": c["name"], "args": c.get("args", {})})
@@ -387,7 +556,15 @@ def local_agent(state: TripState) -> TripState:
         msgs = tr["messages"]
         out = msgs[-1].content if msgs else out
 
-    return {"messages": [SystemMessage(content=out)], "local": out, "tool_calls": calls}
+    if citation_lines:
+        out = f"{out}\n\nSources:\n" + "\n".join(citation_lines)
+
+    return {
+        "messages": [SystemMessage(content=out)],
+        "local": out,
+        "local_context": context_text,
+        "tool_calls": calls,
+    }
 
 
 def itinerary_agent(state: TripState) -> TripState:
