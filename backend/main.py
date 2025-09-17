@@ -3,41 +3,51 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
+from typing_extensions import TypedDict, Annotated
 import json
 import os
+import operator
 from pathlib import Path
 from dotenv import load_dotenv, find_dotenv
-load_dotenv(find_dotenv())
 
-# Feature flag toggles semantic retrieval for the local agent.
-ENABLE_RAG = os.getenv("ENABLE_RAG", "1").lower() not in {"0", "false", "no"}
+# Phoenix/OpenInference imports
+from arize.otel import register
+from openinference.instrumentation.langchain import LangChainInstrumentor
+from openinference.instrumentation.litellm import LiteLLMInstrumentor
+from openinference.instrumentation import using_prompt_template
+from openinference.instrumentation.mcp import MCPInstrumentor
 
-# Minimal observability via Arize/OpenInference (optional)
-try:
-    from arize.otel import register
-    from openinference.instrumentation.langchain import LangChainInstrumentor
-    from openinference.instrumentation.litellm import LiteLLMInstrumentor
-    from openinference.instrumentation import using_prompt_template
-    _TRACING = True
-except Exception:
-    def using_prompt_template(**kwargs):  # type: ignore
-        from contextlib import contextmanager
-        @contextmanager
-        def _noop():
-            yield
-        return _noop()
-    _TRACING = False
 
-# LangGraph + LangChain
+# LangGraph + LangChain imports
 from langgraph.graph import StateGraph, END, START
 from langgraph.prebuilt import ToolNode
-from typing_extensions import TypedDict, Annotated
-import operator
 from langchain_core.messages import BaseMessage, SystemMessage
 from langchain_core.tools import tool
 from langchain_core.documents import Document
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_community.vectorstores import InMemoryVectorStore
+
+load_dotenv(find_dotenv())
+
+# Feature flags keep optional demos opt-in.
+ENABLE_RAG = os.getenv("ENABLE_RAG", "1").lower() not in {"0", "false", "no"}
+ENABLE_MCP = os.getenv("ENABLE_MCP", "0").lower() not in {"0", "false", "no"}
+
+# Initialize Phoenix tracing early - MUST be before MCP client creation
+space_id = os.getenv("ARIZE_SPACE_ID")
+api_key = os.getenv("ARIZE_API_KEY")
+tracer_provider = None
+if space_id and api_key:
+    tracer_provider = register(space_id=space_id, api_key=api_key, project_name="ai-trip-planner")
+    LangChainInstrumentor().instrument(tracer_provider=tracer_provider, include_chains=True, include_agents=True, include_tools=True)
+    LiteLLMInstrumentor().instrument(tracer_provider=tracer_provider, skip_dep_check=True)
+    if ENABLE_MCP:
+        MCPInstrumentor().instrument(tracer_provider=tracer_provider)
+
+if ENABLE_MCP:
+    import anyio
+    from mcp.server import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
 
 
 class TripRequest(BaseModel):
@@ -210,21 +220,130 @@ def _init_llm():
 llm = _init_llm()
 
 
+class MCPWeatherClient:
+    """In-process MCP server + client pair for deterministic weather lookups."""
+
+    def __init__(self) -> None:
+        self._tool_name = "weather_mcp"
+        
+        self._weather_db = {
+            "prague": {
+                "temperature": "6-14°C",
+                "conditions": "Crisp mornings, light rain",
+                "advice": "Layer up and carry a compact umbrella",
+            },
+            "bangkok": {
+                "temperature": "27-33°C",
+                "conditions": "Humid afternoons, evening storms",
+                "advice": "Light fabrics, hydrate, bring a poncho",
+            },
+            "dubai": {
+                "temperature": "24-36°C",
+                "conditions": "Dry heat with breezy nights",
+                "advice": "High-SPF sunscreen and breathable layers",
+            },
+            "barcelona": {
+                "temperature": "14-24°C",
+                "conditions": "Sunny with a coastal breeze",
+                "advice": "Light jacket for evenings, sunscreen by day",
+            },
+            "tokyo": {
+                "temperature": "10-22°C",
+                "conditions": "Cool mornings, clear afternoons",
+                "advice": "Layered outfits and comfortable rainproof shoes",
+            },
+            "rome": {
+                "temperature": "12-23°C",
+                "conditions": "Mild with scattered showers",
+                "advice": "Carry a light sweater and umbrella",
+            },
+            "lisbon": {
+                "temperature": "13-21°C",
+                "conditions": "Coastal breeze, patchy clouds",
+                "advice": "Windbreaker plus comfy walking shoes",
+            },
+            "marrakech": {
+                "temperature": "16-30°C",
+                "conditions": "Warm days, cool desert nights",
+                "advice": "Layer your outfits and pack sun protection",
+            },
+            "new york": {
+                "temperature": "5-18°C",
+                "conditions": "Variable with a chance of rain",
+                "advice": "Light coat, closed shoes, compact umbrella",
+            },
+        }
+
+        self._server = FastMCP(
+            name="Weather MCP Demo",
+            instructions="Deterministic weather tool for instrumentation demos.",
+        )
+
+        # Register MCP tool - let MCP instrumentation handle tracing automatically
+        @self._server.tool(name=self._tool_name, description="Return a simple weather briefing for a destination.")
+        def _weather_tool(destination: str) -> str:
+            return self._build_summary(destination)
+
+    def lookup(self, destination: str) -> str:
+        return anyio.run(self._invoke_tool, destination)
+
+    async def _invoke_tool(self, destination: str) -> str:
+        assert create_connected_server_and_client_session is not None
+        async with create_connected_server_and_client_session(
+            self._server._mcp_server,
+            raise_exceptions=True,
+        ) as session:
+            # Ensure tool metadata is populated for validation + traces.
+            await session.list_tools()
+            result = await session.call_tool(self._tool_name, {"destination": destination})
+            if result.isError:
+                raise RuntimeError("MCP weather tool returned an error result")
+
+            parts = []
+            for block in result.content:
+                text_val = getattr(block, "text", None)
+                if text_val:
+                    parts.append(text_val)
+            summary = "\n".join(parts).strip()
+            if not summary:
+                raise RuntimeError("MCP weather tool produced no content")
+            return summary
+
+    def _build_summary(self, destination: str) -> str:
+        city_key = destination.split(",")[0].strip().lower()
+        payload = self._weather_db.get(city_key)
+        if payload:
+            return (
+                f"MCP Weather • {destination}: {payload['temperature']} with {payload['conditions']}. "
+                f"Tip: {payload['advice']}."
+            )
+        return (
+            f"MCP Weather • {destination}: Seasonal averages unavailable. "
+            "Check a forecast a few days ahead and pack adaptable layers."
+        )
+
+
+if ENABLE_MCP:
+    MCP_WEATHER_CLIENT = MCPWeatherClient()
+else:
+    MCP_WEATHER_CLIENT = None
+
+
 # Minimal tools (deterministic for tutorials)
 @tool
 def essential_info(destination: str) -> str:
-    """Return essential destination info like weather, sights, and etiquette."""
-    # Real-world destination data
+    """Return essential destination info like top sights and local etiquette (not weather)."""
+    # Real-world destination data (weather removed - use MCP weather tool instead)
     info_db = {
-        "Prague": "Weather: 5-15°C spring/fall, 20-25°C summer. Top sights: Prague Castle, Charles Bridge, Old Town Square. Etiquette: Remove shoes indoors, quiet on public transport.",
-        "Bangkok": "Weather: 25-35°C year-round, monsoon May-Oct. Top sights: Grand Palace, Wat Pho, Chatuchak Market. Etiquette: Remove shoes in temples, dress modestly, don't touch heads.",
-        "Dubai": "Weather: 25-45°C, hottest Jun-Sep. Top sights: Burj Khalifa, Dubai Mall, Gold Souk. Etiquette: Modest dress in public, no PDA, respect Ramadan customs.",
-        "Barcelona": "Weather: 10-25°C, mild winters. Top sights: Sagrada Familia, Park Güell, Las Ramblas. Etiquette: Late dining (9-10pm), siesta time respected.",
-        "Tokyo": "Weather: 5-30°C seasonal variation. Top sights: Senso-ji, Shibuya, Mount Fuji day trip. Etiquette: No eating while walking, bow for greetings, quiet on trains.",
-        "Rome": "Weather: 8-30°C Mediterranean climate. Top sights: Colosseum, Vatican, Trevi Fountain. Etiquette: Dress modestly in churches, no touching artifacts.",
-        "Lisbon": "Weather: 10-28°C, mild year-round. Top sights: Belém Tower, Jerónimos, Alfama. Etiquette: Greet shopkeepers, late dinners common.",
-        "Marrakech": "Weather: 8-38°C, hot summers. Top sights: Jemaa el-Fnaa, Majorelle Garden, Souks. Etiquette: Haggling expected, modest dress, ask before photos.",
-        "New York": "Weather: -3-30°C seasonal extremes. Top sights: Statue of Liberty, Central Park, Times Square. Etiquette: Walk fast, stand right on escalators, tip 20%."
+        "Prague": "Top sights: Prague Castle, Charles Bridge, Old Town Square. Etiquette: Remove shoes indoors, quiet on public transport.",
+        "Bangkok": "Top sights: Grand Palace, Wat Pho, Chatuchak Market. Etiquette: Remove shoes in temples, dress modestly, don't touch heads.",
+        "Dubai": "Top sights: Burj Khalifa, Dubai Mall, Gold Souk. Etiquette: Modest dress in public, no PDA, respect Ramadan customs.",
+        "Barcelona": "Top sights: Sagrada Familia, Park Güell, Las Ramblas. Etiquette: Late dining (9-10pm), siesta time respected.",
+        "Tokyo": "Top sights: Senso-ji, Shibuya, Mount Fuji day trip. Etiquette: No eating while walking, bow for greetings, quiet on trains.",
+        "Rome": "Top sights: Colosseum, Vatican, Trevi Fountain. Etiquette: Dress modestly in churches, no touching artifacts.",
+        "Lisbon": "Top sights: Belém Tower, Jerónimos, Alfama. Etiquette: Greet shopkeepers, late dinners common.",
+        "Marrakech": "Top sights: Jemaa el-Fnaa, Majorelle Garden, Souks. Etiquette: Haggling expected, modest dress, ask before photos.",
+        "New York": "Top sights: Statue of Liberty, Central Park, Times Square. Etiquette: Walk fast, stand right on escalators, tip 20%."
     }
     
     # Extract city name from destination string
@@ -234,6 +353,14 @@ def essential_info(destination: str) -> str:
             return info_db[key]
     
     return f"Essential info for {destination}: Check seasonal weather patterns, research top attractions, respect local customs and dress codes."
+
+
+@tool
+def mcp_weather(destination: str) -> str:
+    """Get current weather conditions and packing advice for the destination via MCP."""
+    if MCP_WEATHER_CLIENT:
+        return MCP_WEATHER_CLIENT.lookup(destination)
+    raise RuntimeError("MCP weather client failed to initialize.")
 
 
 @tool
@@ -446,22 +573,33 @@ class TripState(TypedDict):
 def research_agent(state: TripState) -> TripState:
     req = state["trip_request"]
     destination = req["destination"]
-    prompt_t = (
-        "You are a research assistant.\n"
-        "Gather essential information about {destination}.\n"
-        "Use at most one tool if needed."
-    )
+    if ENABLE_MCP:
+        prompt_t = (
+            "You are a research assistant.\n"
+            "First, call the mcp_weather tool to get weather for {destination}.\n"
+            "Then use other tools as needed for additional information."
+        )
+    else:
+        prompt_t = (
+            "You are a research assistant.\n"
+            "Gather essential information about {destination}.\n"
+            "Use at most one tool if needed."
+        )
     vars_ = {"destination": destination}
+    tools = [essential_info, weather_brief, visa_brief]
+    if ENABLE_MCP:
+        tools.append(mcp_weather)
     with using_prompt_template(template=prompt_t, variables=vars_, version="v1"):
-        agent = llm.bind_tools([essential_info, weather_brief, visa_brief])
+        agent = llm.bind_tools(tools)
         res = agent.invoke([SystemMessage(content=prompt_t.format(**vars_))])
 
     out = res.content
     calls: List[Dict[str, Any]] = []
+    
     if getattr(res, "tool_calls", None):
         for c in res.tool_calls:
             calls.append({"agent": "research", "tool": c["name"], "args": c.get("args", {})})
-        tool_node = ToolNode([essential_info, weather_brief, visa_brief])
+        tool_node = ToolNode(tools)
         tr = tool_node.invoke({"messages": [res]})
         msgs = tr["messages"]
         out = msgs[-1].content if msgs else out
@@ -636,17 +774,6 @@ def health():
     return {"status": "healthy", "service": "ai-trip-planner"}
 
 
-# Initialize tracing once at startup, not per request
-if _TRACING:
-    try:
-        space_id = os.getenv("ARIZE_SPACE_ID")
-        api_key = os.getenv("ARIZE_API_KEY")
-        if space_id and api_key:
-            tp = register(space_id=space_id, api_key=api_key, project_name="ai-trip-planner")
-            LangChainInstrumentor().instrument(tracer_provider=tp, include_chains=True, include_agents=True, include_tools=True)
-            LiteLLMInstrumentor().instrument(tracer_provider=tp, skip_dep_check=True)
-    except Exception:
-        pass
 
 @app.post("/plan-trip", response_model=TripResponse)
 def plan_trip(req: TripRequest):
